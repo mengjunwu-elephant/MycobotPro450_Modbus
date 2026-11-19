@@ -27,18 +27,16 @@ class ModbusRTU:
         self.timeout = timeout
         self.debug = debug
         self.motion_timeout = motion_timeout
-        # 创建线程锁
         self._lock = threading.RLock()
 
         if self.debug:
             self._setup_debug_logging()
 
-        # 串口连接也放在锁保护下
         with self._lock:
             self.ser = serial.Serial(
                 port=self.port,
                 baudrate=self.baud,
-                timeout=self.timeout
+                timeout=self.timeout,
             )
 
     def _setup_debug_logging(self):
@@ -57,9 +55,6 @@ class ModbusRTU:
         logger.addHandler(handler)
         logger.propagate = False
 
-    # ----------------------
-    # CRC16(MODBUS)
-    # ----------------------
     def crc16(self, data: bytes):
         crc = 0xFFFF
         for pos in data:
@@ -70,7 +65,7 @@ class ModbusRTU:
                     crc ^= 0xA001
                 else:
                     crc >>= 1
-        return crc.to_bytes(2, byteorder='little')
+        return crc.to_bytes(2, byteorder="little")
 
     def _expected_resp_len(self, resp: bytes):
         """根据已收到字节推断完整帧长度；信息不足时返回 None。"""
@@ -78,7 +73,6 @@ class ModbusRTU:
             return None
         func = resp[1]
         if func & 0x80:
-            # Modbus 异常响应：从站+功能码+异常码+CRC
             return 5
         if func == 0x03:
             if len(resp) < 3:
@@ -88,17 +82,28 @@ class ModbusRTU:
             if len(resp) < 4:
                 return None
             reg = (resp[2] << 8) | resp[3]
-            # 0x005B 到位反馈：从站+功能码+地址2+数量2+状态2+CRC2
             if reg == ARRIVAL_FEEDBACK_ADDR:
                 return 10
-            # 标准写多寄存器应答：8 字节
             return 8
         return None
+
+    def _raise_if_exception(self, frame: bytes):
+        if len(frame) >= 3 and (frame[1] & 0x80):
+            code = frame[2]
+            if self.debug:
+                logger.error(
+                    "Modbus exception func=0x%02x code=%d frame=%s",
+                    frame[1], code, frame.hex(),
+                )
+            raise ValueError(f"Modbus exception: func=0x{frame[1]:02x} code={code}")
 
     def _validate_crc(self, frame: bytes):
         if len(frame) < 4:
             if self.debug:
-                logger.error("Response too short: %d bytes, data=%s", len(frame), frame.hex())
+                logger.error(
+                    "Response too short: %d bytes, data=%s",
+                    len(frame), frame.hex(),
+                )
             raise ValueError(f"Response too short: {len(frame)} bytes")
         data = frame[:-2]
         crc_recv = frame[-2:]
@@ -109,11 +114,13 @@ class ModbusRTU:
                     "CRC ERROR recv=%s calc=%s frame=%s",
                     crc_recv.hex(), crc_calc.hex(), frame.hex(),
                 )
-            raise ValueError(f"CRC ERROR recv={crc_recv.hex()} calc={crc_calc.hex()}")
+            raise ValueError(
+                f"CRC ERROR recv={crc_recv.hex()} calc={crc_calc.hex()}"
+            )
         return frame
 
     def _recv_frame(self, timeout=None):
-        """按功能码拼出一整帧并做 CRC 校验。"""
+        """按功能码拼出一整帧，做 CRC 校验，并拒绝异常帧。"""
         if timeout is None:
             timeout = self.timeout
         start_time = time.time()
@@ -141,7 +148,9 @@ class ModbusRTU:
                 logger.error("No response from device (timeout)")
             raise TimeoutError("No response from device")
 
-        return self._validate_crc(resp)
+        frame = self._validate_crc(resp)
+        self._raise_if_exception(frame)
+        return frame
 
     def _send_frame(self, payload: bytes, clear_buffer=True):
         frame = payload + self.crc16(payload)
@@ -153,9 +162,6 @@ class ModbusRTU:
         self.ser.flush()
         return frame
 
-    # ----------------------
-    # 通用发送函数（已包含线程锁）
-    # ----------------------
     def send(self, payload: bytes, resp_len=None):
         with self._lock:
             self._send_frame(payload)
@@ -164,7 +170,7 @@ class ModbusRTU:
     def write_multiple_regs(
         self,
         reg_addr,
-        values,
+        values=None,
         wait_arrival=False,
         _async=False,
         motion_timeout=None,
@@ -174,11 +180,14 @@ class ModbusRTU:
 
         Args:
             reg_addr: 起始寄存器地址
-            values: 寄存器值列表
+            values: 寄存器值列表；空列表表示协议中的 0 寄存器写入
             wait_arrival: 是否等待 0x5B 到位反馈（运动指令）
-            _async: True 时只发送不等待到位，返回 1（对齐 pymycobot）
+            _async: True 时发送并读完写应答后返回 1，不等待到位
             motion_timeout: 到位等待超时（秒），默认 self.motion_timeout
         """
+        if values is None:
+            values = []
+
         with self._lock:
             addr_h = (reg_addr >> 8) & 0xFF
             addr_l = reg_addr & 0xFF
@@ -189,32 +198,47 @@ class ModbusRTU:
 
             data_bytes = bytearray()
             for value in values:
-                data_bytes.extend([(value >> 8) & 0xFF, value & 0xFF])
+                v = int(value) & 0xFFFF
+                data_bytes.extend([(v >> 8) & 0xFF, v & 0xFF])
 
             payload = bytes([
                 self.slave,
                 0x10,
                 addr_h, addr_l,
                 num_h, num_l,
-                byte_count
+                byte_count,
             ]) + bytes(data_bytes)
 
-            # 异步：只发指令，对齐 pymycobot 返回 1
+            def _read_write_ack():
+                ack = self._recv_frame(timeout=self.timeout)
+                if len(ack) < 6 or ack[1] != 0x10:
+                    if self.debug:
+                        logger.error("Unexpected write ACK: %s", ack.hex())
+                    raise ValueError(f"Unexpected write ACK: {ack.hex()}")
+                ack_addr = (ack[2] << 8) | ack[3]
+                if ack_addr != reg_addr:
+                    if self.debug:
+                        logger.error(
+                            "Write ACK addr mismatch: expect=0x%04x got=0x%04x frame=%s",
+                            reg_addr, ack_addr, ack.hex(),
+                        )
+                    raise ValueError(
+                        f"Write ACK addr mismatch: expect=0x{reg_addr:04x} "
+                        f"got=0x{ack_addr:04x}"
+                    )
+                return ack
+
+            # 异步：发送 + 读完写应答，不等待 0x5B
             if wait_arrival and _async:
                 self._send_frame(payload)
+                _read_write_ack()
                 return 1
 
             if wait_arrival:
                 if motion_timeout is None:
                     motion_timeout = self.motion_timeout
                 self._send_frame(payload)
-                # 第一层：标准 0x10 写应答
-                ack = self._recv_frame(timeout=self.timeout)
-                if len(ack) < 4 or ack[1] != 0x10:
-                    if self.debug:
-                        logger.error("Unexpected write ACK: %s", ack.hex())
-                    raise ValueError(f"Unexpected write ACK: {ack.hex()}")
-                # 第二层：0x5B 到位反馈
+                _read_write_ack()
                 arrival = self._recv_frame(timeout=motion_timeout)
                 if (
                     len(arrival) < 10
@@ -229,13 +253,11 @@ class ModbusRTU:
                     logger.debug("Arrival status: %s", status)
                 return status
 
-            resp = self.send(payload)
-            return resp
+            self._send_frame(payload)
+            return self._recv_frame(timeout=self.timeout)
 
     def read_reg(self, reg_addr, reg_len=1):
-        """
-        读取寄存器数据（线程安全）
-        """
+        """读取寄存器数据（线程安全）"""
         with self._lock:
             addr_h = (reg_addr >> 8) & 0xFF
             addr_l = reg_addr & 0xFF
@@ -246,31 +268,32 @@ class ModbusRTU:
                 self.slave,
                 0x03,
                 addr_h, addr_l,
-                num_h, num_l
+                num_h, num_l,
             ])
             resp = self.send(payload)
-            # resp 格式： addr func bytecount data… crc
             byte_count = resp[2]
             data = resp[3:3 + byte_count]
-            # 如果是单寄存器返回（2 字节）
+            if len(data) < byte_count:
+                raise ValueError(
+                    f"Incomplete register data: expect {byte_count} bytes, got {len(data)}"
+                )
             if byte_count == 2:
                 return (data[0] << 8) | data[1]
 
-            # 多寄存器返回（列表）
             values = []
             for i in range(0, byte_count, 2):
+                if i + 1 >= len(data):
+                    break
                 values.append((data[i] << 8) | data[i + 1])
             return values
 
     def close(self):
         """安全关闭串口连接"""
-        if hasattr(self, 'ser') and self.ser.is_open:
+        if hasattr(self, "ser") and self.ser.is_open:
             self.ser.close()
 
     def __enter__(self):
-        """支持上下文管理器"""
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        """退出上下文时自动关闭连接"""
         self.close()
