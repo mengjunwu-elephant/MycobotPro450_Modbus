@@ -67,25 +67,10 @@ class ModbusRTU:
                     crc >>= 1
         return crc.to_bytes(2, byteorder="little")
 
-    def _expected_resp_len(self, resp: bytes):
-        """根据已收到字节推断完整帧长度；信息不足时返回 None。"""
-        if len(resp) < 2:
-            return None
-        func = resp[1]
-        if func & 0x80:
-            return 5
-        if func == 0x03:
-            if len(resp) < 3:
-                return None
-            return 3 + resp[2] + 2
-        if func == 0x10:
-            if len(resp) < 4:
-                return None
-            reg = (resp[2] << 8) | resp[3]
-            if reg == ARRIVAL_FEEDBACK_ADDR:
-                return 10
-            return 8
-        return None
+    def _crc_ok(self, frame: bytes) -> bool:
+        if len(frame) < 4:
+            return False
+        return frame[-2:] == self.crc16(frame[:-2])
 
     def _raise_if_exception(self, frame: bytes):
         if len(frame) >= 3 and (frame[1] & 0x80):
@@ -120,22 +105,76 @@ class ModbusRTU:
         return frame
 
     def _recv_frame(self, timeout=None):
-        """按功能码拼出一整帧，做 CRC 校验，并拒绝异常帧。"""
+        """
+        按功能码拼出一整帧，做 CRC 校验，并拒绝异常帧。
+
+        对 0x10 写应答：
+        - 0x005B 到位反馈固定 10 字节
+        - 其它地址先按标准 8 字节校验；CRC 失败则再读成 10 字节
+          （设备可能回：地址+数量+状态字+CRC）
+        """
         if timeout is None:
             timeout = self.timeout
         start_time = time.time()
         resp = b""
+        # 非 0x5B 的 0x10：8 字节 CRC 失败后改为等待 10 字节
+        write_resp_need_10 = False
 
         while time.time() - start_time < timeout:
             chunk = self.ser.read(1)
-            if chunk:
-                resp += chunk
-                expected = self._expected_resp_len(resp)
-                if expected is not None and len(resp) >= expected:
+            if not chunk:
+                time.sleep(0.01)
+                continue
+
+            resp += chunk
+            if len(resp) < 2:
+                continue
+
+            func = resp[1]
+            if func & 0x80:
+                if len(resp) >= 5:
+                    resp = resp[:5]
+                    break
+                continue
+
+            if func == 0x03:
+                if len(resp) < 3:
+                    continue
+                expected = 3 + resp[2] + 2
+                if len(resp) >= expected:
                     resp = resp[:expected]
                     break
-            else:
-                time.sleep(0.01)
+                continue
+
+            if func == 0x10:
+                if len(resp) < 4:
+                    continue
+                reg = (resp[2] << 8) | resp[3]
+                if reg == ARRIVAL_FEEDBACK_ADDR or write_resp_need_10:
+                    if len(resp) >= 10:
+                        resp = resp[:10]
+                        break
+                    continue
+
+                if len(resp) >= 8:
+                    candidate = resp[:8]
+                    if self._crc_ok(candidate):
+                        resp = candidate
+                        break
+                    # 标准 8 字节 ACK CRC 不通，改按带状态字的 10 字节帧收
+                    write_resp_need_10 = True
+                    if self.debug:
+                        logger.debug(
+                            "0x10 8-byte CRC failed, try 10-byte status frame: %s",
+                            candidate.hex(),
+                        )
+                    if len(resp) >= 10:
+                        resp = resp[:10]
+                        break
+                continue
+
+            # 未知功能码：继续攒字节直到超时
+            continue
 
         if self.debug:
             if resp:
@@ -146,7 +185,7 @@ class ModbusRTU:
         if not resp:
             if self.debug:
                 logger.error("No response from device (timeout)")
-            raise TimeoutError("No response from device")
+            return None
 
         frame = self._validate_crc(resp)
         self._raise_if_exception(frame)
@@ -165,7 +204,24 @@ class ModbusRTU:
     def send(self, payload: bytes, resp_len=None):
         with self._lock:
             self._send_frame(payload)
-            return self._recv_frame(timeout=self.timeout)
+            resp = self._recv_frame(timeout=self.timeout)
+            if resp is None:
+                return -1
+            return resp
+
+    def _parse_write_response(self, resp: bytes) -> int:
+        """
+        解析 0x10 写应答为状态码整数。
+
+        - 10 字节（地址+数量+状态+CRC）：返回状态字
+        - 8 字节标准 ACK：返回 1 表示写成功
+        """
+        if len(resp) >= 10:
+            status = (resp[6] << 8) | resp[7]
+            if getattr(self, "debug", False):
+                logger.debug("Write status: %s", status)
+            return status
+        return 1
 
     def write_multiple_regs(
         self,
@@ -184,6 +240,11 @@ class ModbusRTU:
             wait_arrival: 是否等待 0x5B 到位反馈（运动指令）
             _async: True 时发送并读完写应答后返回 1，不等待到位
             motion_timeout: 到位等待超时（秒），默认 self.motion_timeout
+
+        Returns:
+            int: 普通写返回应答状态码（10 字节帧为状态字，8 字节 ACK 为 1）；
+                 运动到位返回 0x5B 状态码；_async 运动指令返回 1；
+                 无响应/超时返回 -1
         """
         if values is None:
             values = []
@@ -211,6 +272,8 @@ class ModbusRTU:
 
             def _read_write_ack():
                 ack = self._recv_frame(timeout=self.timeout)
+                if ack is None:
+                    return None
                 if len(ack) < 6 or ack[1] != 0x10:
                     if self.debug:
                         logger.error("Unexpected write ACK: %s", ack.hex())
@@ -231,15 +294,19 @@ class ModbusRTU:
             # 异步：发送 + 读完写应答，不等待 0x5B
             if wait_arrival and _async:
                 self._send_frame(payload)
-                _read_write_ack()
+                if _read_write_ack() is None:
+                    return -1
                 return 1
 
             if wait_arrival:
                 if motion_timeout is None:
                     motion_timeout = self.motion_timeout
                 self._send_frame(payload)
-                _read_write_ack()
+                if _read_write_ack() is None:
+                    return -1
                 arrival = self._recv_frame(timeout=motion_timeout)
+                if arrival is None:
+                    return -1
                 if (
                     len(arrival) < 10
                     or arrival[1] != 0x10
@@ -254,10 +321,13 @@ class ModbusRTU:
                 return status
 
             self._send_frame(payload)
-            return self._recv_frame(timeout=self.timeout)
+            resp = self._recv_frame(timeout=self.timeout)
+            if resp is None:
+                return -1
+            return self._parse_write_response(resp)
 
     def read_reg(self, reg_addr, reg_len=1):
-        """读取寄存器数据（线程安全）"""
+        """读取寄存器数据（线程安全）。无响应时返回 -1。"""
         with self._lock:
             addr_h = (reg_addr >> 8) & 0xFF
             addr_l = reg_addr & 0xFF
@@ -271,6 +341,8 @@ class ModbusRTU:
                 num_h, num_l,
             ])
             resp = self.send(payload)
+            if resp == -1:
+                return -1
             byte_count = resp[2]
             data = resp[3:3 + byte_count]
             if len(data) < byte_count:

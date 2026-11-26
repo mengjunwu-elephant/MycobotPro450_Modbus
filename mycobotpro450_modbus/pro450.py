@@ -34,7 +34,9 @@ def _encode_coord_value(axis, value):
 
 
 def _u16_pairs_to_i32(raw):
-    """将成对的 uint16（高字在前）转为 int32 列表。"""
+    """将成对的 uint16（高字在前）转为 int32 列表。无响应时透传 -1。"""
+    if raw == -1:
+        return -1
     if not isinstance(raw, list):
         raise ValueError(f"Expected register list, got: {raw!r}")
     if len(raw) % 2 != 0:
@@ -49,7 +51,9 @@ def _u16_pairs_to_i32(raw):
 
 
 def _as_reg_list(raw, expect_len=None):
-    """将 read_reg 结果规范为列表，并可选校验长度。"""
+    """将 read_reg 结果规范为列表，并可选校验长度。无响应时透传 -1。"""
+    if raw == -1:
+        return -1
     values = list(raw) if isinstance(raw, list) else [raw]
     if expect_len is not None and len(values) < expect_len:
         raise ValueError(
@@ -67,7 +71,8 @@ class Pro450(ModbusRTU):
 
     def get_system_version(self):
         """获取主控版本号"""
-        return self.read_reg(CommandAddress.SYSTEM_VERSION, 1) / 10
+        value = self.read_reg(CommandAddress.SYSTEM_VERSION, 1)
+        return -1 if value == -1 else value / 10
 
     def get_robot_type(self):
         """获取机器人型号（如 4500）"""
@@ -79,7 +84,8 @@ class Pro450(ModbusRTU):
 
     def get_atom_version(self):
         """获取末端版本号"""
-        return self.read_reg(CommandAddress.ATOM_VERSION, 1) / 10
+        value = self.read_reg(CommandAddress.ATOM_VERSION, 1)
+        return -1 if value == -1 else value / 10
 
     # ==================== 模式 / 状态读取 ====================
 
@@ -180,6 +186,8 @@ class Pro450(ModbusRTU):
             每个关节 4 项：[关节发送异常, 关节获取异常, 末端发送异常, 末端读取异常]
         """
         raw = _as_reg_list(self.read_reg(CommandAddress.COMM_ERROR_COUNTS, 24), 24)
+        if raw == -1:
+            return -1
         if joint_id is None:
             return [raw[i:i + 4] for i in range(0, 24, 4)]
         start = (joint_id - 1) * 4
@@ -188,11 +196,15 @@ class Pro450(ModbusRTU):
     def get_angles(self):
         """获取所有关节角度（单位：度）"""
         raw = _as_reg_list(self.read_reg(CommandAddress.ANGLES, 6), 6)
+        if raw == -1:
+            return -1
         return [_to_signed16(d) / 100 for d in raw]
 
     def get_coords(self):
         """获取末端坐标系坐标（位置单位：mm，旋转单位：度）"""
         raw = _as_reg_list(self.read_reg(CommandAddress.COORDS, 6), 6)
+        if raw == -1:
+            return -1
         return [
             _to_signed16(raw[0]) / 10,
             _to_signed16(raw[1]) / 10,
@@ -223,7 +235,7 @@ class Pro450(ModbusRTU):
                 if threshold is None:
                     threshold = 1.0
                 current = self.get_angles()
-                if len(data) != 6 or len(current) != 6:
+                if current == -1 or len(data) != 6 or len(current) != 6:
                     return -1
                 for target, now in zip(data, current):
                     if abs(float(target) - float(now)) > threshold:
@@ -236,7 +248,7 @@ class Pro450(ModbusRTU):
                 elif not isinstance(threshold, (list, tuple)):
                     threshold = (threshold,) * 6
                 current = self.get_coords()
-                if len(data) != 6 or len(current) != 6:
+                if current == -1 or len(data) != 6 or len(current) != 6:
                     return -1
                 for target, now, thr in zip(data, current, threshold):
                     if abs(float(target) - float(now)) > float(thr):
@@ -273,20 +285,26 @@ class Pro450(ModbusRTU):
     def get_joint_min_angles(self):
         """获取全关节最小限位（度）"""
         raw = _as_reg_list(self.read_reg(CommandAddress.JOINT_MIN_ANGLES, 6), 6)
+        if raw == -1:
+            return -1
         return [_to_signed16(v) / 100 for v in raw]
 
     def get_joint_max_angles(self):
         """获取全关节最大限位（度）"""
         raw = _as_reg_list(self.read_reg(CommandAddress.JOINT_MAX_ANGLES, 6), 6)
+        if raw == -1:
+            return -1
         return [_to_signed16(v) / 100 for v in raw]
 
     def get_joint_min_angle(self, joint_id):
         """获取指定关节最小限位（度）"""
-        return self.get_joint_min_angles()[joint_id - 1]
+        values = self.get_joint_min_angles()
+        return -1 if values == -1 else values[joint_id - 1]
 
     def get_joint_max_angle(self, joint_id):
         """获取指定关节最大限位（度）"""
-        return self.get_joint_max_angles()[joint_id - 1]
+        values = self.get_joint_max_angles()
+        return -1 if values == -1 else values[joint_id - 1]
 
     def get_max_speed(self, mode=None):
         """
@@ -296,6 +314,8 @@ class Pro450(ModbusRTU):
             mode: 0-角度速度，1-坐标速度；None 返回 [angle, coord]
         """
         values = _as_reg_list(self.read_reg(CommandAddress.GET_MAX_SPEED, 2), 1)
+        if values == -1:
+            return -1
         if mode is None:
             return values
         if mode < 0 or mode >= len(values):
@@ -310,6 +330,8 @@ class Pro450(ModbusRTU):
             mode: 0-角度加速度，1-坐标加速度；None 返回 [angle, coord]
         """
         values = _as_reg_list(self.read_reg(CommandAddress.GET_MAX_ACC, 2), 1)
+        if values == -1:
+            return -1
         if mode is None:
             return values
         if mode < 0 or mode >= len(values):
@@ -328,6 +350,8 @@ class Pro450(ModbusRTU):
             pin_no: 1~12 返回单路；None 返回全部 12 路
         """
         values = _as_reg_list(self.read_reg(CommandAddress.BASE_IO_INPUT, 12), 12)
+        if values == -1:
+            return -1
         if pin_no is None:
             return values
         if pin_no < 1 or pin_no > len(values):
@@ -337,16 +361,22 @@ class Pro450(ModbusRTU):
     def get_servos_speed(self):
         """获取各关节伺服速度"""
         raw = _as_reg_list(self.read_reg(CommandAddress.SERVOS_SPEED, 6), 6)
+        if raw == -1:
+            return -1
         return [_to_signed16(i) for i in raw]
 
     def get_servos_current(self):
         """获取各关节伺服电流"""
         raw = _as_reg_list(self.read_reg(CommandAddress.SERVOS_CURRENT, 6), 6)
+        if raw == -1:
+            return -1
         return [_to_signed16(i) for i in raw]
 
     def get_servos_status(self):
         """获取各关节伺服状态"""
         raw = _as_reg_list(self.read_reg(CommandAddress.SERVOS_STATUS, 6), 6)
+        if raw == -1:
+            return -1
         return [_to_signed16(i) for i in raw]
 
     def get_motor_temps(self):
@@ -714,7 +744,7 @@ class Pro450(ModbusRTU):
         resp = self.write_multiple_regs(
             CommandAddress.FLASH_TOOL_FIRMWARE, [main_int, modified_version]
         )
-        if _async:
+        if resp == -1 or _async:
             return resp
 
         logger.info("Firmware burning in progress, waiting about 45 seconds...")

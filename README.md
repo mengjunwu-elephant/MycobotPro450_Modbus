@@ -93,7 +93,8 @@ with Pro450("COM10", baudrate=115200) as robot:
 robot = Pro450("COM10", baudrate=115200, debug=True)
 ```
 
-超时、响应过短、CRC 错误会在 `debug=True` 时记录错误日志，并继续抛出异常。
+无响应/超时：读/写接口统一返回 `-1`（`debug=True` 时仍记 ERROR 日志，不再抛超时异常）。  
+响应过短、CRC 错误等仍会抛出异常。
 
 ## 运动到位反馈（0x5B）
 
